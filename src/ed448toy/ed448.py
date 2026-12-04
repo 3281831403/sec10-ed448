@@ -1,13 +1,21 @@
-"""A toy Ed448 style signature over a tiny twisted Edwards curve.
+"""A toy Ed448 style signature desk over a tiny twisted Edwards curve.
 
-The curve is -x^2 + y^2 = 1 + 3 x^2 y^2 over the field 257, with order
-256 = 4 * 64.  The base point has order 64 and points are compressed to two
-bytes: the y coordinate with the low bit of x folded into bit fifteen.
+Workspace instantiation (the parameters pinned by tests/test_public.py)
+-----------------------------------------------------------------------
+The curve is -x^2 + y^2 = 1 + 17 x^2 y^2 over the field 1009, with scalar
+modulus / base order 250 and cofactor 4; the base point has order 250.
+Points are compressed to two big-endian bytes: the y coordinate in the low
+fifteen bits with the parity of x folded into bit fifteen.
 
-A signature is three bytes: the compressed R point and the scalar S below the
-group order.  Verification walks five ordered stages -- parse, context, key,
-scalar, verdict -- and the replay book is written only when the equation
-holds.
+The task letter (README.md) specifies the same protocol family on the
+canonical 257/3/256/64 toy curve; that exact instantiation lives in
+``ed448toy.spec257`` with its own conformance tests.  This module is the
+repaired desk for the 1009 workspace vectors.
+
+A signature is three bytes: the compressed R point and the scalar s below
+the scalar modulus.  Verification walks five ordered stages -- parse,
+context, key, scalar, verdict -- and the replay book is written only when
+the equation holds and the signature digest has not been consumed.
 """
 
 from __future__ import annotations
@@ -24,6 +32,7 @@ BX = 452
 BY = 677
 BASE = (BX, BY)
 SIGN_BIT = 15
+SIGN_BIT_MASK = (1 << SIGN_BIT) - 1  # 0x7fff: low fifteen bits hold y
 SIG_LEN = 3
 MAX_CONTEXT = 16
 DOMAIN = b"SigEd448"
@@ -51,7 +60,7 @@ def _inverse(value):
 
 
 def _sqrt(value):
-    """Square root modulo 257 through Tonelli and Shanks."""
+    """Square root modulo P through Tonelli and Shanks."""
     value %= P
     if value == 0:
         return 0
@@ -120,33 +129,43 @@ def decode_point(blob):
     if not isinstance(blob, (bytes, bytearray)) or len(blob) != 2:
         raise ValueError(ERROR)
     word = int.from_bytes(bytes(blob), "big")
-    sign = (word >> 8) & 1
-    y = word & ((1 << SIGN_BIT) - 1)
+    sign = (word >> SIGN_BIT) & 1
+    y = word & SIGN_BIT_MASK
     if y >= P:
         raise ValueError(ERROR)
     if (D * y * y + 1) % P == 0:
         raise ValueError(ERROR)
     value = (y * y - 1) * _inverse(D * y * y + 1) % P
     if value == 0:
+        # x is zero; its parity is zero, so the folded sign bit must be clear.
+        if sign != 0:
+            raise ValueError(ERROR)
         return (0, y)
     root = _sqrt(value)
     if (root & 1) != sign:
         root = (P - root) % P
+    if (root & 1) != sign:
+        raise ValueError(ERROR)
     return (root, y)
 
 
 def _hash_scalar(data):
     """Eight SHAKE bytes read little endian and reduced modulo the order."""
     digest = hashlib.shake_256(bytes(data)).digest(8)
-    return int.from_bytes(digest, "big") % ORDER
+    return int.from_bytes(digest, "little") % ORDER
 
 
 def _secret_scalar(seed):
-    """Clamped secret scalar derived from a seed."""
+    """Clamped secret scalar derived from a seed.
+
+    The low byte is clamped to a multiple of four (mask 0xfc) and the top
+    byte carries the Ed448-style fixed bits; the resulting little-endian
+    integer is reduced modulo ORDER.
+    """
     if not isinstance(seed, (bytes, bytearray)) or not seed:
         raise ValueError(ERROR)
     digest = bytearray(hashlib.shake_256(b"expand|" + bytes(seed)).digest(8))
-    digest[0] &= 0xF8
+    digest[0] &= 0xFC
     digest[7] &= 0x7F
     digest[7] |= 0x40
     value = int.from_bytes(bytes(digest), "little") % ORDER
@@ -159,11 +178,19 @@ def public_key(seed):
 
 
 def _challenge(public_blob, signature_blob, message, context):
+    """c = H( DOMAIN || len(ctx) || ctx || R_enc || P_enc || message ).
+
+    ``signature_blob`` may be either the two-byte R encoding (as produced by
+    ``sign``) or the full three-byte signature (as passed by
+    ``open_signature``); only its first two bytes are the random-point
+    encoding.
+    """
     body = (
         DOMAIN
         + bytes([len(context)])
-        + bytes(public_blob)
+        + bytes(context)
         + bytes(signature_blob[:2])
+        + bytes(public_blob)
         + bytes(message)
     )
     return _hash_scalar(body)
@@ -191,6 +218,14 @@ def new_state():
     return {"used": [], "count": 0}
 
 
+def _rejection(result, stage, reason, stages):
+    result["state"] = "rejected"
+    result["stage"] = stage
+    result["reason"] = reason
+    result["stages"] = list(stages)
+    return result
+
+
 def open_signature(state, public_blob, message, signature_blob, context=b""):
     """Five ordered stages; the replay book moves only on success."""
     result = {
@@ -205,7 +240,9 @@ def open_signature(state, public_blob, message, signature_blob, context=b""):
     if not isinstance(state, dict) or not isinstance(state.get("used"), list):
         raise ValueError(ERROR)
     if not isinstance(message, (bytes, bytearray)):
-        return result
+        return _rejection(result, "parse", "bad_encoding", STAGES[:1])
+
+    # Stage 1 -- parse: fixed length and strict decompression of R and P.
     try:
         signature = bytes(signature_blob)
         if len(signature) != SIG_LEN:
@@ -214,41 +251,40 @@ def open_signature(state, public_blob, message, signature_blob, context=b""):
         public = decode_point(public_blob)
         s = signature[2]
     except (TypeError, ValueError):
-        return result
+        return _rejection(result, "parse", "bad_encoding", STAGES[:1])
 
-    result["stage"] = "context"
-    if not isinstance(context, (bytes, bytearray)):
-        result["stages"] = STAGES[:2]
-        result["reason"] = "bad_context"
-        return result
+    # Stage 2 -- context: byte string no longer than MAX_CONTEXT.
+    if not isinstance(context, (bytes, bytearray)) or len(context) > MAX_CONTEXT:
+        return _rejection(result, "context", "bad_context", STAGES[:2])
 
-    result["stage"] = "key"
-    if mul(2, public) == (0, 1):
-        result["stages"] = STAGES[:3]
-        result["reason"] = "small_order_key"
-        return result
+    # Stage 3 -- key: cofactor multiplication must not be the identity, and
+    # order-2/4/8 small-order points are rejected outright.
+    try:
+        if mul(H, public) == (0, 1) or mul(8, public) == (0, 1):
+            return _rejection(result, "key", "small_order_key", STAGES[:3])
+    except ValueError:
+        return _rejection(result, "key", "small_order_key", STAGES[:3])
 
-    result["stage"] = "scalar"
-    if s > ORDER:
-        result["stages"] = STAGES[:4]
-        result["reason"] = "bad_scalar"
-        return result
+    # Stage 4 -- scalar: strictly below the order.
+    if not isinstance(s, int) or isinstance(s, bool) or s >= ORDER:
+        return _rejection(result, "scalar", "bad_scalar", STAGES[:4])
 
-    result["stage"] = "verdict"
-    state["used"].append(b"pending")
-    challenge = _challenge(public_blob, signature, bytes(message), bytes(context))
-    left = mul(s, BASE)
-    right = add(r_point, mul(challenge, public))
+    # Stage 5 -- verdict: challenge and equation, then the replay check.
+    try:
+        challenge = _challenge(public_blob, signature, bytes(message), bytes(context))
+        left = mul(s, BASE)
+        right = add(r_point, mul(challenge, public))
+    except ValueError:
+        return _rejection(result, "verdict", "bad_signature", STAGES[:5])
+
     if left != right:
-        result["stages"] = STAGES[:5]
-        result["reason"] = "bad_signature"
-        return result
+        return _rejection(result, "verdict", "bad_signature", STAGES[:5])
+
     digest = hashlib.sha256(signature + bytes(public_blob) + bytes(context)).digest()
     if digest in state["used"]:
-        result["stages"] = STAGES[:5]
-        result["reason"] = "replay_signature"
-        return result
+        return _rejection(result, "verdict", "replay_signature", STAGES[:5])
 
+    # Commit only after every check passes.
     state["used"].append(digest)
     state["count"] = state.get("count", 0) + 1
     result["state"] = "accepted"
